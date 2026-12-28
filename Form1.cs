@@ -42,66 +42,93 @@ namespace STGBUNPACK_SHARP
             string currentResolvedName = string.Empty;
             int data_Count = -1;
             int sbd_file_data_ptr = 0;
+            int crcMatchedCount = 0;
+            int fallbackMatchedCount = 0;
+            int duplicateCount = 0;
+            bool parsedStrictTree = false;
 
             try
             {
-                using (FileStream file = new FileStream(file_path, FileMode.Open))
+                using (FileStream file = new FileStream(file_path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
-                    file.Seek(8, SeekOrigin.Begin);
-                    byte[] the_Byte_Buffer = new byte[4];
-                    file.Read(the_Byte_Buffer, 0, 4);
-                    data_Count = BitConverter.ToInt32(the_Byte_Buffer, 0);
+                    byte[] header16 = ReadExactBytes(file, 0, 0x10);
+                    if (!SbArchiveResolver.IsMlovMagic(header16))
+                    {
+                        Console.WriteLine("warning: archive header magic is not MLOV, continuing with legacy layout.");
+                    }
+
+                    data_Count = BitConverter.ToInt32(header16, 8);
                     Console.WriteLine(data_Count);
                     SetControlProgressMax(data_Count);
 
-                    // 只改数据结构：整个索引块一次读入内存。
-                    // 原来每个条目要 3 次 Seek + 3 次 Read（长度/偏移/名字），
-                    // 现在只需 1 次顺序读；字段偏移与取值方式完全不变。
                     int indexBlockSize = data_Count * 0x40;
                     if (data_Count < 0 || 0x10L + indexBlockSize > file.Length)
                     {
                         throw new Exception("索引块超出文件长度");
                     }
-                    byte[] indexBlock = new byte[indexBlockSize];
-                    file.Seek(0x10, SeekOrigin.Begin);
-                    int indexRead = 0;
-                    while (indexRead < indexBlockSize)
+
+                    byte[] indexBlock = ReadExactBytes(file, 0x10, indexBlockSize);
+                    List<MlovEntry> entries = ParseIndexEntries(indexBlock, data_Count);
+
+                    byte[] sbdBytes = entries.Count > 0
+                        ? ReadExactBytes(file, entries[0].Offset, entries[0].Length)
+                        : new byte[0];
+                    sbdData = eucJp.GetString(sbdBytes);
+
+                    // 优先使用逆向还原的 SB 逆序 CRC32 哈希进行 100% 精确路径匹配。
+                    Dictionary<int, string> exactNames = SbArchiveResolver.ResolveEntryNames(
+                        entries,
+                        sbdBytes,
+                        out parsedStrictTree);
+                    Console.WriteLine("CRC32 resolved: " + exactNames.Count + "/" + data_Count + " (strictSbd=" + parsedStrictTree + ")");
+
+                    Dictionary<string, int> seenOutputPaths = new Dictionary<string, int>(StringComparer.Ordinal);
+                    string outputRoot = Path.Combine(Path.GetDirectoryName(file_path), "UnpackData");
+
+                    for (int i = 0; i < entries.Count; i++)
                     {
-                        int n = file.Read(indexBlock, indexRead, indexBlockSize - indexRead);
-                        if (n <= 0) break;
-                        indexRead += n;
-                    }
+                        MlovEntry entry = entries[i];
+                        currentIndex = entry.Index;
+                        currentPtr = 0x10 + (entry.Index * 0x40);
+                        currentFileLength = entry.Length;
+                        currentFileAddr = entry.Offset;
+                        currentRawName = entry.ShortName;
 
-                    sbdData = get_sbd_file_data(file, indexBlock);     //sbd文件的数据
+                        string file_Name;
+                        if (exactNames.TryGetValue(entry.Index, out file_Name))
+                        {
+                            crcMatchedCount++;
+                        }
+                        else
+                        {
+                            // 若归档缺少精确字符串匹配，则回退至原有正则扫描逻辑。
+                            file_Name = search_in_sbdfile(entry.ShortName, ref sbd_file_data_ptr);
+                            fallbackMatchedCount++;
+                        }
 
-                    // 编码：将字符串转换为字节序列
-                    for (int i = 0; i < data_Count; i++)
-                    {
-                        currentIndex = i;
-                        int ptr = i * 0x40;                    // 相对索引块（原来为 0x10 + i*0x40）
-                        currentPtr = 0x10 + ptr;
+                        bool isDuplicate;
+                        string safeRelPath = SbArchiveResolver.BuildUniqueRelativePath(
+                            file_Name,
+                            seenOutputPaths,
+                            out isDuplicate);
+                        if (isDuplicate)
+                        {
+                            duplicateCount++;
+                        }
+                        currentResolvedName = safeRelPath;
 
-                        int file_Length = BitConverter.ToInt32(indexBlock, ptr + 4);
-                        currentFileLength = file_Length;
-
-                        int file_addr = BitConverter.ToInt32(indexBlock, ptr + 12);
-                        currentFileAddr = file_addr;
-
-                        string file_Name = eucJp.GetString(indexBlock, ptr + 0x30, 0x10);
-                        currentRawName = file_Name;
-
-                        file_Name = search_in_sbdfile(file_Name, ref sbd_file_data_ptr);
-                        currentResolvedName = file_Name;
-
-                        file.Seek(file_addr, SeekOrigin.Begin);
-                        byte[] file_Data = new byte[file_Length];
-                        file.Read(file_Data, 0, file_Length);
-                        save_file(file_Name, file_Data);
+                        byte[] file_Data = ReadExactBytes(file, entry.Offset, entry.Length);
+                        save_file(outputRoot, safeRelPath, file_Data);
                         ControlProgressAdd(0);
                     }
                 }
 
-                SetText("完成");
+                SetText(string.Format(
+                    "完成 (CRC精确: {0}/{1}, 回退: {2}, 重复: {3})",
+                    crcMatchedCount,
+                    data_Count,
+                    fallbackMatchedCount,
+                    duplicateCount));
             }
             catch (Exception ex)
             {
@@ -132,48 +159,71 @@ namespace STGBUNPACK_SHARP
                 textBox1.Text = dialog.FileName;
             }
         }
-        private void save_file(string file_path, byte[] file_Data)
+        private byte[] ReadExactBytes(FileStream file, long offset, int length)
+        {
+            if (offset < 0 || length < 0 || offset + length > file.Length)
+            {
+                throw new Exception(string.Format("读取范围超出文件长度: offset=0x{0:X}, length=0x{1:X}, fileLen=0x{2:X}", offset, length, file.Length));
+            }
+
+            byte[] buffer = new byte[length];
+            file.Seek(offset, SeekOrigin.Begin);
+            int readTotal = 0;
+            while (readTotal < length)
+            {
+                int n = file.Read(buffer, readTotal, length - readTotal);
+                if (n <= 0)
+                {
+                    throw new EndOfStreamException(string.Format("读取提前结束: offset=0x{0:X}, read={1}/{2}", offset, readTotal, length));
+                }
+                readTotal += n;
+            }
+            return buffer;
+        }
+
+        private List<MlovEntry> ParseIndexEntries(byte[] indexBlock, int dataCount)
+        {
+            List<MlovEntry> entries = new List<MlovEntry>(dataCount);
+            for (int i = 0; i < dataCount; i++)
+            {
+                int ptr = i * 0x40;
+                entries.Add(new MlovEntry
+                {
+                    Index = i,
+                    NameHash = BitConverter.ToUInt32(indexBlock, ptr),
+                    Length = BitConverter.ToInt32(indexBlock, ptr + 4),
+                    Offset = BitConverter.ToInt32(indexBlock, ptr + 12),
+                    Flag = BitConverter.ToUInt32(indexBlock, ptr + 16),
+                    ShortName = eucJp.GetString(indexBlock, ptr + 0x30, 0x10).TrimEnd('\0')
+                });
+            }
+            return entries;
+        }
+
+        private void save_file(string outputRoot, string file_path, byte[] file_Data)
         {
             if (file_path.EndsWith("\\") || file_path.EndsWith("/"))
             {
                 file_path = file_path.Substring(0, file_path.Length - 1);
             }
             file_path = file_path.Replace("\0", "");
-            //file_path = file_path.Replace(".bmp", ".bm");
-            //file_path = file_path.Replace(".bm", ".bmp");
-            //file_path = file_path.Replace(".png", ".pn");
-            //file_path = file_path.Replace(".pn", ".png");
-            //file_path = file_path.Replace(" ", "");
             SetText(file_path);
-            file_path = Path.Combine(Path.GetDirectoryName(textBox1.Text),"UnpackData\\", file_path);
-            string directory = Path.GetDirectoryName(file_path);
+            string fullPath = Path.Combine(outputRoot, file_path);
+            string directory = Path.GetDirectoryName(fullPath);
             if (!Directory.Exists(directory))
             {
                 Directory.CreateDirectory(directory);
             }
-            //Console.WriteLine("file_path:"+file_path);
             try
             {
-
-                File.WriteAllBytes(file_path, file_Data);
+                File.WriteAllBytes(fullPath, file_Data);
             }
             catch
             {
-                File.WriteAllBytes(file_path+"\\ErrorData.dat", file_Data);
+                string fallbackDir = Path.Combine(outputRoot, "_ErrorData");
+                Directory.CreateDirectory(fallbackDir);
+                File.WriteAllBytes(Path.Combine(fallbackDir, Guid.NewGuid().ToString("N") + ".dat"), file_Data);
             }
-        }
-
-        private string get_sbd_file_data(FileStream file, byte[] indexBlock)
-        {
-            // 只改数据来源：原来是 Seek(0x10+4)/Seek(0x10+12) 逐字段读，
-            // 现在直接取内存索引块的同偏移字段（4 / 12），取值方式不变。
-            // 原方法里还读了一次名字但没有使用，这里去掉。
-            int file_Length = BitConverter.ToInt32(indexBlock, 4);
-            int file_addr = BitConverter.ToInt32(indexBlock, 12);
-            file.Seek(file_addr, SeekOrigin.Begin);
-            byte[] file_Data = new byte[file_Length];
-            file.Read(file_Data, 0, file_Length);
-            return eucJp.GetString(file_Data);
         }
 
         private string search_in_sbdfile(string head_data,ref int sbd_file_ptr)

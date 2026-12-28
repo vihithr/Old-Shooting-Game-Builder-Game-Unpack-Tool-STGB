@@ -32,13 +32,15 @@
 
 ## 工作原理
 
-- 跳过头部后读取文件数量，遍历索引获取长度、偏移与名称占位。
-- 首个索引指向 `.sbd` 字符串块，利用正则匹配恢复完整文件路径与扩展名。
-- 将每个文件写入 `UnpackData\`，自动创建所需目录。
+- 校验 `MLOV` 文件头并读取完整索引表（路径逆序 CRC32 哈希、长度、偏移、16 字节短名）
+- 优先解析第 0 项 `.sbd` 的递归块结构提取全部 CP932 路径候选，按 SB 原生逆序 CRC32（多项式 `0xEDB88320`，初值 `0`）精确还原 100% 原始相对路径
+- 若遇到旧版/异常 `.sbd` 或哈希未命中条目，自动回退至原始字符串扫描与正则匹配，并保护重复路径（追加 `__dupN`）避免静默覆盖
+- 清理向上越界路径段（`..`），并将写入失败数据隔离至 `_ErrorData\`，完成后在界面显示精确命中/回退/重复统计
 
 ## 目录结构
 
-- `Form1.cs`：解包逻辑与事件处理
+- `Form1.cs`：解包流程、UI 事件与回退正则匹配
+- `SbArchiveResolver.cs`：SB 逆序 CRC32 哈希、递归 `.sbd` 字符串提取、精确路径还原与安全去重
 - `Form1.Designer.cs` / `Form1.resx`：窗体布局与资源
 - `Program.cs`：程序入口
 - `STGBUNPACK_SHARP.csproj`：项目配置（.NET Framework 4.8）
@@ -86,13 +88,15 @@ This Windows Forms utility extracts and reconstructs legacy Shmups GameBuilder p
 
 ## How It Works
 
-- Reads the file count after the header, then iterates index entries for size, offset, and placeholder names.
-- Uses the first index entry’s `.sbd` string block and regex matching to restore full paths and extensions.
-- Writes each file to `UnpackData\`, creating directories as needed.
+- Validates the `MLOV` header and reads the full index table (reverse-CRC32 path hash, length, offset, and 16-byte truncated short name)
+- Parses entry 0's recursive `.sbd` tree to collect CP932 path candidates and resolves exact relative paths using SB's native reverse-CRC32 (`0xEDB88320`, init `0`, no final XOR)
+- Falls back gracefully to raw string scanning and legacy regex matching when an archive lacks an exact hash match, and preserves duplicate archive entries with `__dupN` suffixes instead of overwriting
+- Neutralizes `..` path traversal segments, isolates failed writes under `_ErrorData\`, and reports exact/fallback/duplicate counts on completion
 
 ## Project Layout
 
-- `Form1.cs`: unpack logic and UI events
+- `Form1.cs`: unpack workflow, UI events, and legacy regex fallback
+- `SbArchiveResolver.cs`: SB reverse-CRC32 hashing, recursive `.sbd` string extraction, exact path resolution, and safe duplicate handling
 - `Form1.Designer.cs` / `Form1.resx`: form layout and resources
 - `Program.cs`: application entry point
 - `STGBUNPACK_SHARP.csproj`: project configuration (.NET Framework 4.8)
